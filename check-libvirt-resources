@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+#
+# check-libvirt-resources
+#
+# Toont hoeveel CPU-cores, RAM en schijfruimte (libvirt storage pool "default",
+# standaard /var/lib/libvirt/images) er vrij zijn op één of meer libvirt
+# hypervisors (AlmaLinux 9/10), en kiest optioneel de meest geschikte host
+# voor een nieuwe VM.
+#
+# Zonder hosts draait het script lokaal. Met hosts draait het vanaf een
+# management node en stuurt het zichzelf via `ssh <host> bash -s` naar elke
+# hypervisor; daar hoeft dus niets geïnstalleerd te worden behalve virsh
+# (libvirt-client).
+#
+# Exitcodes:
+#   0  minstens één host voldoet aan de eisen (of: geen eisen opgegeven en
+#      minstens één host succesvol uitgelezen)
+#   1  geen enkele host voldoet
+#   2  ongeldige aanroep
+#   3  geen enkele host kon worden uitgelezen
+#
+# Gemaakt door Claude op een prompt van Onno, 2026-11-19
+#
+set -o nounset -o pipefail
+
+VERSION="1.0.1"
+PROG=${0##*/}
+
+# ---- standaardinstellingen -------------------------------------------------
+URI="qemu:///system"
+POOL="default"
+IMAGES_DIR="/var/lib/libvirt/images"
+
+REQ_CORES=0
+REQ_MEM=0              # bytes
+REQ_DISK=0             # bytes
+CPU_RATIO=1            # vCPU-overcommit (1 = geen overcommit)
+MEM_RESERVE=$((2 * 1024 ** 3))   # RAM dat voor de host zelf gereserveerd blijft
+DISK_RESERVE=0
+RUNNING_ONLY=0         # 1 = alleen draaiende VM's meetellen als 'toegewezen'
+DISK_MODE="actual"     # actual | committed
+
+OUTPUT="table"         # table | json
+BEST_ONLY=0
+SSH_USER=""
+USE_SUDO=0
+SSH_TIMEOUT=10
+JOBS=10
+SSH_OPTS=()
+HOSTS=()
+PROBE=0
+
+usage() {
+    cat <<EOF
+Gebruik: $PROG [opties] [HOST ...]
+
+Toont vrije cores, RAM en schijfruimte op libvirt-hypervisors en kiest de
+meest geschikte host voor een nieuwe VM. Zonder HOST wordt de lokale machine
+gecontroleerd; met HOST(s) gebeurt dat via SSH (parallel).
+
+Benodigde resources (optioneel):
+  -c, --cores N            aantal vCPU's dat de nieuwe VM nodig heeft
+  -m, --memory GROOTTE     RAM, bv. 8G, 4096M, 1.5T (zonder eenheid = GiB)
+  -d, --disk GROOTTE       schijfruimte in de images-pool, bv. 50G
+
+Rekenregels:
+      --cpu-ratio R        toegestane vCPU-overcommit, bv. 4 (standaard: 1)
+      --mem-reserve G      RAM gereserveerd voor de host (standaard: 2G)
+      --disk-reserve G     schijfruimte die vrij moet blijven (standaard: 0)
+      --running-only       alleen draaiende VM's tellen als toegewezen
+                           (standaard: alle gedefinieerde VM's, ook uitgeschakeld)
+      --disk-committed     reken met de volledige virtuele grootte van alle
+                           volumes (thin provisioning volledig uitgegroeid)
+                           i.p.v. alleen de werkelijk vrije ruimte
+
+Libvirt:
+      --pool NAAM          storage pool (standaard: default)
+      --images-dir PAD     fallback-pad als de pool niet bestaat/actief is
+                           (standaard: /var/lib/libvirt/images)
+      --uri URI            libvirt-URI op de hypervisor (standaard: qemu:///system)
+
+Hosts / SSH:
+  -f, --hosts-file BESTAND hosts uit bestand lezen (één per regel, # = commentaar)
+  -u, --user GEBRUIKER     SSH-gebruiker
+      --sudo               op de hypervisor uitvoeren via 'sudo -n'
+      --ssh-opt OPTIE      extra ssh-optie, herhaalbaar (bv. --ssh-opt -p2222)
+  -t, --timeout SEC        SSH connect-timeout (standaard: 10)
+  -j, --jobs N             maximaal aantal parallelle SSH-verbindingen (standaard: 10)
+
+Uitvoer:
+  -o, --output FORMAAT     table (standaard) of json
+  -b, --best               alleen de naam van de beste geschikte host tonen
+                           (handig in scripts); exitcode 1 als er geen is
+  -h, --help               deze hulp
+  -V, --version            versie
+
+Voorbeelden:
+  $PROG                                   # lokale hypervisor
+  $PROG -c 4 -m 8G -d 80G hv01 hv02 hv03
+  $PROG --cpu-ratio 4 -c 8 -m 16G -f hypervisors.txt -u root
+  HOST=\$($PROG -b -c 2 -m 4G -d 40G -f hypervisors.txt) && echo "Maak VM op \$HOST"
+
+Score = het kleinste resterende percentage (cores, RAM of schijf) ná plaatsing
+van de nieuwe VM. De host met de hoogste score heeft de meeste ruimte over in
+zijn krapste resource en is daarom de beste kandidaat.
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 2; }
+
+# "8G", "8GiB", "512M", "1.5T", "100" (=GiB) -> bytes
+to_bytes() {
+    local s=${1^^}
+    s=${s%IB}
+    [[ $s =~ [KMGT]B$ ]] && s=${s%B}
+    awk -v s="$s" 'BEGIN {
+        if (!match(s, /^[0-9]+(\.[0-9]+)?/)) exit 1
+        n = substr(s, 1, RLENGTH); u = substr(s, RLENGTH + 1)
+        m["K"] = 1024; m["M"] = 1024^2; m["G"] = 1024^3; m["T"] = 1024^4; m[""] = 1024^3
+        if (!(u in m)) exit 1
+        printf "%.0f\n", n * m[u]
+    }'
+}
+
+size_arg() { to_bytes "$2" || die "ongeldige grootte voor $1: '$2'"; }
+
+oneline() { tr '\n|' '  /' <<<"$1" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'; }
+
+# =============================================================================
+# PROBE: draait op de hypervisor zelf en geeft key=value-regels terug
+# =============================================================================
+probe() {
+    export LC_ALL=C   # virsh-uitvoer niet vertaald, zodat het parsen werkt
+    local V=(virsh -q -c "$URI")
+    local out
+
+    if ! command -v virsh >/dev/null 2>&1; then
+        echo "error=virsh niet gevonden (dnf install libvirt-client)"
+        return 1
+    fi
+
+    # --- CPU en totaal geheugen ------------------------------------------------
+    if ! out=$("${V[@]}" nodeinfo </dev/null 2>&1); then
+        echo "error=virsh nodeinfo mislukt: $(oneline "$out")"
+        return 1
+    fi
+    local cpu_total mem_total_k
+    cpu_total=$(sed -n 's/^CPU(s):[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$out")
+    mem_total_k=$(sed -n 's/^Memory size:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$out")
+
+    # --- actueel beschikbaar geheugen (free + buffers + cached) ---------------
+    local mem_avail_k=""
+    if out=$("${V[@]}" nodememstats </dev/null 2>/dev/null); then
+        mem_avail_k=$(awk -F: '{
+                k = $1; gsub(/[[:space:]]/, "", k); v = $2; gsub(/[^0-9]/, "", v)
+                if (k == "free" || k == "buffers" || k == "cached") s += v
+            } END { printf "%.0f", s }' <<<"$out")
+    fi
+    [[ -n $mem_avail_k ]] || mem_avail_k=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+
+    # --- aan VM's toegewezen vCPU's en geheugen -------------------------------
+    local list_opt=(--all)
+    (( RUNNING_ONLY )) && list_opt=(--state-running)
+    local domlist
+    if ! domlist=$("${V[@]}" list "${list_opt[@]}" --name </dev/null 2>&1); then
+        echo "error=virsh list mislukt: $(oneline "$domlist")"
+        return 1
+    fi
+    local vcpus=0 memk=0 ndom=0 nrun=0 d info c m
+    while IFS= read -r d; do
+        [[ -n $d ]] || continue
+        info=$("${V[@]}" dominfo --domain "$d" </dev/null 2>/dev/null) || continue
+        c=$(sed -n 's/^CPU(s):[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$info")
+        m=$(sed -n 's/^Max memory:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$info")
+        vcpus=$((vcpus + ${c:-0}))
+        memk=$((memk + ${m:-0}))
+        ndom=$((ndom + 1))
+        grep -q '^State:[[:space:]]*running' <<<"$info" && nrun=$((nrun + 1))
+    done <<<"$domlist"
+
+    # --- schijfruimte: storage pool, met df als fallback ----------------------
+    local src="" path="" total="" used="" avail="" committed="" vp vi cap alloc
+    if "${V[@]}" pool-info --pool "$POOL" </dev/null >/dev/null 2>&1; then
+        # dir-pools cachen hun cijfers; eerst verversen
+        "${V[@]}" pool-refresh --pool "$POOL" </dev/null >/dev/null 2>&1 || true
+        out=$("${V[@]}" pool-info --bytes --pool "$POOL" </dev/null 2>/dev/null)
+        if grep -q '^State:[[:space:]]*running' <<<"$out"; then
+            total=$(sed -n 's/^Capacity:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$out")
+            used=$(sed -n 's/^Allocation:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$out")
+            avail=$(sed -n 's/^Available:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$out")
+            path=$("${V[@]}" pool-dumpxml --pool "$POOL" </dev/null 2>/dev/null \
+                   | sed -n 's:.*<path>\(.*\)</path>.*:\1:p' | head -n1)
+            src="pool:$POOL"
+            committed=0
+            while IFS= read -r vp; do
+                [[ -n $vp ]] || continue
+                vi=$("${V[@]}" vol-info --bytes --vol "$vp" </dev/null 2>/dev/null) || continue
+                cap=$(sed -n 's/^Capacity:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$vi")
+                alloc=$(sed -n 's/^Allocation:[[:space:]]*\([0-9]\+\).*/\1/p' <<<"$vi")
+                cap=${cap:-0}; alloc=${alloc:-0}
+                (( alloc > cap )) && cap=$alloc
+                committed=$((committed + cap))
+            done < <("${V[@]}" vol-list --pool "$POOL" </dev/null 2>/dev/null | awk 'NF >= 2 {print $NF}')
+        fi
+    fi
+    if [[ -z $src || -z $avail ]]; then
+        path=$IMAGES_DIR
+        if read -r total used avail < <(df -B1 --output=size,used,avail "$path" 2>/dev/null | tail -n1); then
+            src="df"
+            committed=""
+        else
+            echo "error=pool '$POOL' niet actief en $path niet leesbaar"
+            return 1
+        fi
+    fi
+
+    echo "host=$(hostname -f 2>/dev/null || hostname)"
+    echo "libvirt=$(virsh -v 2>/dev/null)"
+    echo "cpu_total=${cpu_total:-0}"
+    echo "vcpu_alloc=$vcpus"
+    echo "mem_total=$(( ${mem_total_k:-0} * 1024 ))"
+    echo "mem_alloc=$(( memk * 1024 ))"
+    echo "mem_avail=$(( ${mem_avail_k:-0} * 1024 ))"
+    echo "domains=$ndom"
+    echo "domains_running=$nrun"
+    echo "disk_source=$src"
+    echo "disk_path=$path"
+    echo "disk_total=${total:-0}"
+    echo "disk_used=${used:-0}"
+    echo "disk_avail=${avail:-0}"
+    echo "disk_committed=$committed"
+}
+
+# =============================================================================
+# EVALUATIE: probe-uitvoer -> één record
+#   rank|score|label|host|cores_free|cores_cap|mem_free|mem_cap|disk_free|disk_total|domains|running|tekort|fout
+#   rank: 0 = voldoet, 1 = voldoet niet, 2 = fout
+# =============================================================================
+evaluate() {
+    local label=$1 file=$2 fallback_err=${3:-}
+    local -A R=()
+    local k v
+    while IFS='=' read -r k v; do
+        [[ $k =~ ^[a-z_]+$ ]] && R[$k]=$v
+    done <"$file"
+
+    if [[ -n ${R[error]:-} || -z ${R[cpu_total]:-} ]]; then
+        local err=${R[error]:-$fallback_err}
+        printf '2|-1|%s|%s||||||||||%s\n' "$label" "$label" "$(oneline "${err:-geen geldige uitvoer}")"
+        return
+    fi
+
+    # Alle waarden eerst naar gewone variabelen (met default), zodat dit ook
+    # onder 'set -u' in oudere bash-versies (4.2) goed gaat.
+    local cpu_total=${R[cpu_total]:-0}     vcpu_alloc=${R[vcpu_alloc]:-0}
+    local mem_total=${R[mem_total]:-0}     mem_alloc=${R[mem_alloc]:-0}
+    local mem_avail=${R[mem_avail]:-0}     disk_total=${R[disk_total]:-0}
+    local disk_avail=${R[disk_avail]:-0}   disk_committed=${R[disk_committed]:-}
+    local host=${R[host]:-$label}          ndom=${R[domains]:-0}
+    local nrun=${R[domains_running]:-0}
+
+    local cores_cap cores_free mem_cap mem_free mem_real disk_free
+    cores_cap=$(awk -v t="$cpu_total" -v r="$CPU_RATIO" 'BEGIN { printf "%d", t * r }')
+    cores_free=$(( cores_cap - vcpu_alloc ))
+
+    # Geheugen: toegezegd geheugen én actueel beschikbaar; de krapste telt.
+    mem_cap=$(( mem_total - MEM_RESERVE ))
+    mem_free=$(( mem_cap - mem_alloc ))
+    mem_real=$(( mem_avail - MEM_RESERVE ))
+    (( mem_real < mem_free )) && mem_free=$mem_real
+
+    disk_free=$(( disk_avail - DISK_RESERVE ))
+    if [[ $DISK_MODE == committed && -n $disk_committed ]]; then
+        local dc=$(( disk_total - disk_committed - DISK_RESERVE ))
+        (( dc < disk_free )) && disk_free=$dc
+    fi
+
+    local short=""
+    (( cores_free < REQ_CORES )) && short+=",cores"
+    (( mem_free   < REQ_MEM   )) && short+=",RAM"
+    (( disk_free  < REQ_DISK  )) && short+=",disk"
+    short=${short#,}
+    local rank=0
+    [[ -n $short ]] && rank=1
+
+    local score
+    score=$(awk -v cf="$cores_free" -v cc="$cores_cap" -v rc="$REQ_CORES" \
+                -v mf="$mem_free"   -v mc="$mem_cap"   -v rm="$REQ_MEM" \
+                -v df="$disk_free"  -v dt="$disk_total" -v rd="$REQ_DISK" 'BEGIN {
+        s = 1e9
+        if (cc > 0) { x = (cf - rc) / cc; if (x < s) s = x }
+        if (mc > 0) { x = (mf - rm) / mc; if (x < s) s = x }
+        if (dt > 0) { x = (df - rd) / dt; if (x < s) s = x }
+        if (s == 1e9) s = 0
+        printf "%.1f", s * 100
+    }')
+
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|\n' \
+        "$rank" "$score" "$label" "$host" \
+        "$cores_free" "$cores_cap" "$mem_free" "$mem_cap" \
+        "$disk_free" "$disk_total" "$ndom" "$nrun" "$short"
+}
+
+# =============================================================================
+# Uitvoer
+# =============================================================================
+hr() {   # bytes -> leesbaar (GiB/TiB), ook negatief
+    awk -v b="${1:-0}" 'BEGIN {
+        b += 0; split("B KiB MiB GiB TiB PiB", u, " "); a = b < 0 ? -b : b; i = 1
+        while (a >= 1024 && i < 6) { a /= 1024; i++ }
+        printf "%s%.1f%s", (b < 0 ? "-" : ""), a, u[i]
+    }'
+}
+
+json_str() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+
+print_table() {
+    local -a recs=("$@")
+    local rank score label host cf cc mf mc dfree dt nd nr short err fit
+    printf '%-24s %-7s %7s  %-14s %-22s %-22s %s\n' \
+        HOST VOLDOET SCORE "CORES vrij/max" "RAM vrij/max" "DISK vrij/totaal" "VM's aan/totaal"
+    for r in "${recs[@]}"; do
+        IFS='|' read -r rank score label host cf cc mf mc dfree dt nd nr short err <<<"$r"
+        if (( rank == 2 )); then
+            printf '%-24s %-7s %7s  FOUT: %s\n' "$label" "-" "-" "$err"
+            continue
+        fi
+        if (( rank == 0 )); then fit="ja"; else fit="nee"; fi
+        printf '%-24s %-7s %6s%%  %-14s %-22s %-22s %s\n' \
+            "$label" "$fit" "$score" "$cf/$cc" \
+            "$(hr "$mf")/$(hr "$mc")" "$(hr "$dfree")/$(hr "$dt")" "$nr/$nd"
+        [[ -n $short ]] && printf '%-24s         tekort: %s\n' "" "$short"
+    done
+
+    local req=""
+    (( REQ_CORES )) && req+=" ${REQ_CORES} cores"
+    (( REQ_MEM ))   && req+=" $(hr "$REQ_MEM") RAM"
+    (( REQ_DISK ))  && req+=" $(hr "$REQ_DISK") disk"
+    echo
+    [[ -n $req ]] && echo "Gevraagd:${req}"
+    IFS='|' read -r rank score label _ <<<"${recs[0]}"
+    if (( rank == 0 )); then
+        echo "Beste kandidaat: $label (score ${score}%)"
+    elif [[ -n $req ]]; then
+        echo "Geen enkele host heeft voldoende vrije resources."
+    fi
+}
+
+print_json() {
+    local -a recs=("$@")
+    local rank score label host cf cc mf mc dfree dt nd nr short err first=1
+    echo "{"
+    printf '  "requested": {"cores": %s, "memory_bytes": %s, "disk_bytes": %s},\n' \
+        "$REQ_CORES" "$REQ_MEM" "$REQ_DISK"
+    printf '  "cpu_ratio": %s, "mem_reserve_bytes": %s, "disk_mode": "%s",\n' \
+        "$CPU_RATIO" "$MEM_RESERVE" "$DISK_MODE"
+    IFS='|' read -r rank score label _ <<<"${recs[0]}"
+    if (( rank == 0 )); then printf '  "best": %s,\n' "$(json_str "$label")"; else echo '  "best": null,'; fi
+    echo '  "hosts": ['
+    for r in "${recs[@]}"; do
+        IFS='|' read -r rank score label host cf cc mf mc dfree dt nd nr short err <<<"$r"
+        (( first )) || echo ","
+        first=0
+        if (( rank == 2 )); then
+            printf '    {"name": %s, "ok": false, "error": %s}' "$(json_str "$label")" "$(json_str "$err")"
+        else
+            printf '    {"name": %s, "hostname": %s, "ok": true, "fits": %s, "score": %s, ' \
+                "$(json_str "$label")" "$(json_str "$host")" \
+                "$([[ $rank == 0 ]] && echo true || echo false)" "$score"
+            printf '"cores_free": %s, "cores_max": %s, "mem_free_bytes": %s, "mem_max_bytes": %s, ' \
+                "$cf" "$cc" "$mf" "$mc"
+            printf '"disk_free_bytes": %s, "disk_total_bytes": %s, "vms": %s, "vms_running": %s, "short": %s}' \
+                "$dfree" "$dt" "$nd" "$nr" "$(json_str "$short")"
+        fi
+    done
+    echo
+    echo "  ]"
+    echo "}"
+}
+
+# =============================================================================
+# Remote uitvoeren
+# =============================================================================
+run_remote() {
+    local h=$1 target=$1
+    [[ -n $SSH_USER && $h != *@* ]] && target="$SSH_USER@$h"
+    local args=(--probe --uri "$URI" --pool "$POOL" --images-dir "$IMAGES_DIR")
+    (( RUNNING_ONLY )) && args+=(--running-only)
+    local cmd
+    cmd="bash -s -- $(printf '%q ' "${args[@]}")"
+    (( USE_SUDO )) && cmd="sudo -n $cmd"
+    ssh -o BatchMode=yes -o ConnectTimeout="$SSH_TIMEOUT" ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} \
+        "$target" "$cmd" <"$SELF"
+}
+
+# =============================================================================
+# Hoofdprogramma
+# =============================================================================
+main() {
+    while (( $# )); do
+        local opt=$1 val=""
+        if [[ $opt == --*=* ]]; then val=${opt#*=}; opt=${opt%%=*}; set -- "$opt" "$val" "${@:2}"; fi
+        case $opt in
+            -c|--cores)        [[ ${2:-} =~ ^[0-9]+$ ]] || die "$opt verwacht een geheel getal"; REQ_CORES=$2; shift ;;
+            -m|--memory)       REQ_MEM=$(size_arg "$opt" "${2:-}") || exit 2; shift ;;
+            -d|--disk)         REQ_DISK=$(size_arg "$opt" "${2:-}") || exit 2; shift ;;
+            --cpu-ratio)       [[ ${2:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "$opt verwacht een getal"; CPU_RATIO=$2; shift ;;
+            --mem-reserve)     MEM_RESERVE=$(size_arg "$opt" "${2:-}") || exit 2; shift ;;
+            --disk-reserve)    DISK_RESERVE=$(size_arg "$opt" "${2:-}") || exit 2; shift ;;
+            --running-only)    RUNNING_ONLY=1 ;;
+            --disk-committed)  DISK_MODE="committed" ;;
+            --pool)            POOL=${2:?$opt verwacht een naam}; shift ;;
+            --images-dir)      IMAGES_DIR=${2:?$opt verwacht een pad}; shift ;;
+            --uri)             URI=${2:?$opt verwacht een URI}; shift ;;
+            -f|--hosts-file)
+                [[ -r ${2:-} ]] || die "kan hostsbestand '${2:-}' niet lezen"
+                local line
+                while IFS= read -r line || [[ -n $line ]]; do
+                    line=${line%%#*}; line=${line//[[:space:]]/}
+                    [[ -n $line ]] && HOSTS+=("$line")
+                done <"$2"
+                shift ;;
+            -u|--user)         SSH_USER=${2:?$opt verwacht een gebruiker}; shift ;;
+            --sudo)            USE_SUDO=1 ;;
+            --ssh-opt)         SSH_OPTS+=("${2:?$opt verwacht een optie}"); shift ;;
+            -t|--timeout)      [[ ${2:-} =~ ^[0-9]+$ ]] || die "$opt verwacht seconden"; SSH_TIMEOUT=$2; shift ;;
+            -j|--jobs)         [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "$opt verwacht een getal >= 1"; JOBS=$2; shift ;;
+            -o|--output)       [[ ${2:-} == table || ${2:-} == json ]] || die "$opt: kies table of json"; OUTPUT=$2; shift ;;
+            -b|--best)         BEST_ONLY=1 ;;
+            --probe)           PROBE=1 ;;
+            -h|--help)         usage; exit 0 ;;
+            -V|--version)      echo "$PROG $VERSION"; exit 0 ;;
+            --)                shift; HOSTS+=("$@"); break ;;
+            -*)                die "onbekende optie: $opt (zie --help)" ;;
+            *)                 HOSTS+=("$opt") ;;
+        esac
+        shift
+    done
+
+    if (( PROBE )); then
+        probe
+        exit $?
+    fi
+
+    command -v awk >/dev/null || die "awk niet gevonden"
+
+    local tmp
+    tmp=$(mktemp -d) || die "mktemp mislukt"
+    trap 'rm -rf "$tmp"' EXIT
+
+    local -a labels=() recs=()
+    local i
+
+    if (( ${#HOSTS[@]} == 0 )); then
+        probe >"$tmp/0.out" 2>"$tmp/0.err"
+        echo $? >"$tmp/0.rc"
+        labels=("$(sed -n 's/^host=//p' "$tmp/0.out")")
+        [[ -n ${labels[0]} ]] || labels=("$(hostname)")
+    else
+        SELF=$(readlink -f "${BASH_SOURCE[0]}")
+        command -v ssh >/dev/null || die "ssh niet gevonden"
+        labels=("${HOSTS[@]}")
+        for i in "${!HOSTS[@]}"; do
+            while (( $(jobs -rp | wc -l) >= JOBS )); do sleep 0.2; done
+            ( run_remote "${HOSTS[$i]}" >"$tmp/$i.out" 2>"$tmp/$i.err"; echo $? >"$tmp/$i.rc" ) &
+        done
+        wait
+    fi
+
+    local err rec
+    for i in "${!labels[@]}"; do
+        err=$(grep -v '^[[:space:]]*$' "$tmp/$i.err" 2>/dev/null | tail -n1)
+        [[ -n $err ]] || err="exitcode $(cat "$tmp/$i.rc" 2>/dev/null || echo '?')"
+        rec=$(evaluate "${labels[$i]}" "$tmp/$i.out" "$err" 2>"$tmp/$i.eval")
+        if [[ ! $rec =~ ^[012]\| ]]; then
+            rec="2|-1|${labels[$i]}|${labels[$i]}||||||||||interne fout bij evaluatie: $(oneline "$(cat "$tmp/$i.eval")")"
+        fi
+        recs+=("$rec")
+    done
+
+    # sorteren: eerst geschikt, dan ongeschikt, dan fouten; binnen groep op score
+    mapfile -t recs < <(printf '%s\n' "${recs[@]}" | sort -t'|' -k1,1n -k2,2gr -k3,3)
+
+    local rank label ok=0 fit=0
+    for r in "${recs[@]}"; do
+        IFS='|' read -r rank _ <<<"$r"
+        (( rank < 2 )) && ok=1
+        (( rank == 0 )) && fit=1
+    done
+
+    if (( BEST_ONLY )); then
+        IFS='|' read -r rank _ label _ <<<"${recs[0]}"
+        if (( rank == 0 )); then echo "$label"; exit 0; fi
+        echo "$PROG: geen geschikte host gevonden" >&2
+        (( ok )) && exit 1 || exit 3
+    fi
+
+    case $OUTPUT in
+        json)  print_json "${recs[@]}" ;;
+        *)     print_table "${recs[@]}" ;;
+    esac
+
+    (( ok ))  || exit 3
+    (( fit )) || exit 1
+    exit 0
+}
+
+main "$@"
+exit $?
